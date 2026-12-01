@@ -144,10 +144,16 @@ class PlaybackService : Service() {
     private fun onPlaybackState(state: PlaybackState) {
         lastState = state
 
+        // v0.2.3 — the web side reports artwork as a relative asset path
+        // (e.g. assets/cover-people.webp); resolve it to an absolute
+        // https URL once, so the metadata URI is resolvable and the
+        // bitmap fetch below can actually run.
+        val artworkUrl = resolveArtworkUrl(state.artwork)
+
         // Reuse the bitmap fetched for this artwork URL, if we have one;
         // a new URL resets it (see maybeFetchArtwork).
-        val bitmap = if (state.artwork == artworkFetchUrl) artworkBitmap else null
-        mediaSession.setMetadata(buildMetadata(state, bitmap))
+        val bitmap = if (artworkUrl != null && artworkUrl == artworkFetchUrl) artworkBitmap else null
+        mediaSession.setMetadata(buildMetadata(state, bitmap, artworkUrl))
 
         val playbackState = PlaybackStateCompat.Builder()
             .setState(
@@ -186,17 +192,17 @@ class PlaybackService : Service() {
         // ITEM 4 (artwork, best-effort) — fetch the cover as a real bitmap
         // so the lock screen shows it reliably. Never blocks the
         // notification above: this only starts a background fetch.
-        maybeFetchArtwork(state)
+        maybeFetchArtwork(artworkUrl)
     }
 
-    private fun buildMetadata(state: PlaybackState, artworkBitmap: Bitmap?): MediaMetadataCompat {
+    private fun buildMetadata(state: PlaybackState, artworkBitmap: Bitmap?, artworkUrl: String?): MediaMetadataCompat {
         val builder = MediaMetadataCompat.Builder()
             .putString(MediaMetadataCompat.METADATA_KEY_TITLE, state.title)
             .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, state.artist)
             .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, "Dan Learns Stuff Network")
             .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, state.durationMs)
-        if (state.artwork.isNotEmpty()) {
-            builder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, state.artwork)
+        if (!artworkUrl.isNullOrEmpty()) {
+            builder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, artworkUrl)
         }
         if (artworkBitmap != null) {
             builder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artworkBitmap)
@@ -205,19 +211,19 @@ class PlaybackService : Service() {
     }
 
     /**
-     * ITEM 4 (artwork, best-effort) — when the episode artwork is an
-     * http(s) URL, fetch it on a background thread (4s timeouts, downscaled
-     * to max 512px) and, when it lands, put the real bitmap in the
-     * MediaSession metadata (METADATA_KEY_ALBUM_ART) and rebuild the
-     * notification. Deduped per URL: onPlaybackState runs on every bridge
-     * report, so a fetch only starts when the artwork URL changes. If the
-     * fetch fails or times out, the URI behaviour above is kept and
-     * nothing is retried until the artwork URL changes. If the episode
-     * changed while the fetch was in flight, the bitmap is discarded.
+     * ITEM 4 (artwork, best-effort) — when the episode artwork resolves
+     * to an http(s) URL (see resolveArtworkUrl), fetch it on a background
+     * thread (4s timeouts, downscaled to max 512px) and, when it lands,
+     * put the real bitmap in the MediaSession metadata
+     * (METADATA_KEY_ALBUM_ART) and rebuild the notification. Deduped per
+     * URL: onPlaybackState runs on every bridge report, so a fetch only
+     * starts when the artwork URL changes. If the fetch fails or times
+     * out, the URI behaviour above is kept and nothing is retried until
+     * the artwork URL changes. If the episode changed while the fetch
+     * was in flight, the bitmap is discarded.
      */
-    private fun maybeFetchArtwork(state: PlaybackState) {
-        val url = state.artwork
-        if (url.isEmpty() || !(url.startsWith("http://") || url.startsWith("https://"))) return
+    private fun maybeFetchArtwork(artworkUrl: String?) {
+        val url = artworkUrl ?: return
         if (url == artworkFetchUrl) return
         artworkFetchUrl = url
         artworkBitmap = null
@@ -226,9 +232,9 @@ class PlaybackService : Service() {
             if (bitmap != null) {
                 Handler(Looper.getMainLooper()).post {
                     val current = lastState ?: return@post
-                    if (current.artwork != url) return@post
+                    if (resolveArtworkUrl(current.artwork) != url) return@post
                     artworkBitmap = bitmap
-                    mediaSession.setMetadata(buildMetadata(current, bitmap))
+                    mediaSession.setMetadata(buildMetadata(current, bitmap, url))
                     val notification = buildNotification(current)
                     if (current.playing) {
                         goForeground(notification)
@@ -238,6 +244,27 @@ class PlaybackService : Service() {
                 }
             }
         }.start()
+    }
+
+    /**
+     * v0.2.3 — resolve an artwork reference to an absolute https URL the
+     * phone can fetch. Absolute http(s) URLs pass through; data:/blob:
+     * URLs cannot be fetched natively and return null; anything else is
+     * treated as relative to the app (share-page) URL. Best-effort: if
+     * the resolved URL does not actually serve the image, the fetch
+     * fails quietly and the lock screen keeps the title without art.
+     * The web side (v110) also sends absolute artwork URLs in
+     * dlsn-state, so this is the fallback for older shared versions.
+     */
+    private fun resolveArtworkUrl(artwork: String): String? {
+        if (artwork.isEmpty()) return null
+        if (artwork.startsWith("http://") || artwork.startsWith("https://")) return artwork
+        if (artwork.startsWith("data:") || artwork.startsWith("blob:")) return null
+        return try {
+            URL(URL(getString(R.string.app_url)), artwork).toString()
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun fetchArtworkBitmap(url: String): Bitmap? {

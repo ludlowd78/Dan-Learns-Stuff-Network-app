@@ -287,14 +287,30 @@ class MainActivity : AppCompatActivity(), AudioController {
     }
 
     // ---- AudioController: MediaSession commands -> the web player's audio element ----
+    //
+    // v0.2.3 — commands go through the postMessage relay
+    // (window.__dlsnSendControl, installed by RELAY_JS) because the app
+    // lives in a cross-origin iframe: the old evaluateJavascript
+    // __dlsnControl path runs in the top frame, where the iframe's
+    // <audio> is unreachable (scanFrames skips cross-origin frames),
+    // so lock-screen play/skip silently did nothing. __dlsnControl is
+    // kept as the fallback for a page where the relay never installed.
+    // Skip is ±15 s in both directions (PlaybackService maps
+    // next/previous/fast-forward/rewind to seekBy(±15000), and the
+    // notification actions are -15s/+15s).
 
-    override fun play() = runJs("__dlsnControl('play')")
+    override fun play() = runJs(controlJs("play", 0))
 
-    override fun pause() = runJs("__dlsnControl('pause')")
+    override fun pause() = runJs(controlJs("pause", 0))
 
-    override fun seekTo(positionMs: Long) = runJs("__dlsnControl('seekTo',$positionMs)")
+    override fun seekTo(positionMs: Long) = runJs(controlJs("seekTo", positionMs))
 
-    override fun seekBy(deltaMs: Long) = runJs("__dlsnControl('seekBy',$deltaMs)")
+    override fun seekBy(deltaMs: Long) = runJs(controlJs("seekBy", deltaMs))
+
+    private fun controlJs(cmd: String, value: Long): String {
+        return "if(window.__dlsnSendControl){window.__dlsnSendControl('$cmd',$value)}" +
+            "else{try{window.__dlsnControl('$cmd',$value)}catch(e){}}"
+    }
 
     private fun runJs(js: String) {
         runOnUiThread {
@@ -430,6 +446,10 @@ class MainActivity : AppCompatActivity(), AudioController {
          *   {type:'dlsn-downloadResult', key, ok, payload}
          *   {type:'dlsn-isDownloadedResult', key, requestId, downloaded}
          *   {type:'dlsn-deleteDownloadResult', key, requestId, ok}
+         *   {type:'dlsn-control', cmd, val}  (v0.2.3 — lock-screen
+         *     play/pause/seek commands into the app iframe; sent via
+         *     window.__dlsnSendControl, handled by the app's
+         *     'dlsn-control' listener driving its player audio)
          *
          * Origin is validated loosely: the message must come from this
          * page's own origin, or from one of its iframes (event.source
@@ -482,6 +502,19 @@ class MainActivity : AppCompatActivity(), AudioController {
                   return true;
                 } catch (e) { return false; }
               }
+
+              // v0.2.3 — top -> iframe control path (lock-screen controls).
+              // MediaSession/notification commands are evaluated in this
+              // top frame, where __dlsnControl cannot see the
+              // cross-origin iframe's <audio> (scanFrames skips it), so
+              // play/skip from the lock screen silently did nothing.
+              // This posts the command into the iframe instead; the app
+              // handles 'dlsn-control' by driving its own player audio
+              // element. Exposed on window so Kotlin (MainActivity's
+              // AudioController) can call it via evaluateJavascript.
+              window.__dlsnSendControl = function (cmd, val) {
+                postToApp({ type: 'dlsn-control', cmd: cmd, val: val || 0 });
+              };
 
               // Native -> iframe: called by Kotlin (AudioBridge /
               // DownloadHelper) via evaluateJavascript when a relayed
