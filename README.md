@@ -28,7 +28,11 @@ Daniel's phone, so this native app is the reliable route instead.
   injected after page load) reports play/pause/position/metadata to the
   service, and MediaSession commands (play, pause, seek) are sent back into
   the page to drive that same element. This preserves the web player's
-  resume-position, speed and sleep-timer behaviour.
+  resume-position, speed and sleep-timer behaviour. Since v0.2.3 the
+  commands travel through the postMessage relay (`dlsn-control`), because
+  the app lives in a cross-origin iframe the top frame cannot reach
+  directly — the old direct `__dlsnControl` path silently did nothing,
+  which is why lock-screen play/skip used to not work.
 
 ### Trade-offs, stated plainly
 
@@ -39,9 +43,13 @@ Daniel's phone, so this native app is the reliable route instead.
   this, but it is fragile and was not worth it for v0.1.)
 - **Lock-screen title/artwork are best-effort.** The bridge reads the page's
   own Media Session metadata first, then scrapes the player DOM for a title
-  and cover image, then falls back to the document title. If the web app's
-  markup changes, the worst case is a generic title on the lock screen —
-  playback itself is unaffected.
+  and cover image, then falls back to the document title. Since v0.2.3 the
+  web app sends absolute artwork URLs in its state reports, and the native
+  side resolves any relative path against the app URL and fetches the cover
+  as a bitmap (4s timeouts, max 512px) — before that, relative asset paths
+  never resolved, so no artwork showed. If the web app's markup changes,
+  the worst case is a generic title on the lock screen — playback itself
+  is unaffected.
 - **The app loads the published version of the web app.** New episodes appear
   when the app is shared again from Muse — same as the public link works
   today. If the public link is stale, the app shows older episodes.
@@ -60,7 +68,7 @@ plays. That is a bigger change and is not built here.
 
 1. Open the **Releases** page for this repo:
    https://github.com/ludlowd78/Dan-Learns-Stuff-Network-app/releases
-2. Under **Latest build**, download `app-debug.apk`.
+2. Under **Latest build**, download `app-release.apk`.
 3. Open the downloaded file on the phone. Android will ask to allow
    "Install unknown apps" for the browser/files app — allow it once.
 4. Open **Dan Learns Stuff Network** from the app drawer and press play on an
