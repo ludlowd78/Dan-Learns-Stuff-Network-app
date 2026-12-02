@@ -4,6 +4,28 @@ Running list of changes for the next app update. Daniel adds to this list as
 he thinks of things; the next update implements everything on it, then the
 list is cleared and a fresh one started.
 
+## Done in v0.2.4 (2026-12-02) — tolerant feed parsing (Never Not Funny)
+
+Daniel reported Never Not Funny wouldn't import with credentials. The
+phone's fetch actually got the feed (1.8 s), but the strict XmlPullParser
+then threw "Dangling <" on a malformed itunes:subtitle in that feed —
+browsers tolerate it, the strict parser rejects the whole document. (A
+second, web-side break was found at the same time: credentialed feed
+requests were only reaching the parent frame while the native relay
+listener lives in the top frame, so the fetcher could get a 401; fixed
+in the web app — credentials now go to the top frame pinned to
+https://muse.ai — and relay errors are now shown instead of the
+fallback's generic error.) Native fix, AudioBridge.kt only:
+parseFeedToCompactJson now retries a failed strict parse with the
+itunes:subtitle / itunes:summary blocks stripped, and if that still
+fails falls back to a lenient regex extraction of channel title +
+items. Same compact-JSON contract, no other behaviour changed.
+Changed files: AudioBridge.kt, app/build.gradle.kts (versionCode 6,
+versionName 0.2.4), NEXT-UPDATE.md. Daniel uploads the changed files
+himself; Actions builds; install the new APK over 0.2.3, then retry the
+Never Not Funny import. The GitHub Actions build is the compile check —
+Smith has no Android SDK and cannot compile locally.
+
 ## Done in v0.2.3 (2026-11-29) — lock-screen controls + artwork
 
 Daniel reported the lock-screen play/skip buttons didn't work and the show
