@@ -4,6 +4,22 @@ Running list of changes for the next app update. Daniel adds to this list as
 he thinks of things; the next update implements everything on it, then the
 list is cleared and a fresh one started.
 
+## Done in v0.2.5 (2026-12-02) — real cover art for imported shows
+
+Daniel confirmed Never Not Funny imported fine on v0.2.4, then asked
+for the real cover art. The native fetcher now sends the feed's own
+artwork URL in the compact feed JSON as `feedImage` (itunes:image href
+first, then RSS image url, then Atom logo/icon), extracted in both the
+strict and the lenient parse paths. The web app (separate edit) uses
+feedImage as the imported show's cover, falling back to the generic
+cover when a feed has none, and already-imported shows pick it up on
+their next episode refresh without re-importing. Changed files:
+AudioBridge.kt, app/build.gradle.kts (versionCode 7, versionName
+0.2.5), NEXT-UPDATE.md. Daniel uploads the changed files himself;
+Actions builds; install the new APK over 0.2.4. The GitHub Actions
+build is the compile check — Smith has no Android SDK and cannot
+compile locally.
+
 ## Done in v0.2.4 (2026-12-02) — tolerant feed parsing (Never Not Funny)
 
 Daniel reported Never Not Funny wouldn't import with credentials. The
