@@ -206,8 +206,159 @@ class AudioBridge(private val activity: MainActivity) {
      * (e.g. "1:23:45"); empty when the feed has none. `pubDate` is the
      * raw `pubDate` / `published` string. Throws on malformed XML, which
      * the caller reports as a fetch failure.
+     *
+     * v0.2.4 — tolerance: [parseFeedToCompactJson] now retries a failed
+     * strict parse with the itunes text blocks stripped, then falls back
+     * to a lenient regex extraction, so one malformed element (e.g. a
+     * dangling "<" in an itunes:subtitle, as in the Never Not Funny
+     * feed) no longer fails the whole import. Contract unchanged.
      */
     private fun parseFeedToCompactJson(xml: String): String {
+        // v0.2.4 — tolerant parsing: some real-world feeds (Never Not
+        // Funny) carry a malformed bit — a dangling "<" inside an
+        // itunes:subtitle — that the strict XmlPullParser rejects outright,
+        // while browsers tolerate it. Try strict first; on failure retry
+        // with the itunes text blocks stripped (they are not used in the
+        // compact JSON); if that still fails, fall back to a lenient
+        // regex extraction of the fields the app needs. The returned
+        // contract is unchanged.
+        val (feedTitle, feedDescription, episodes) = try {
+            parseFeedStrict(xml)
+        } catch (e: Exception) {
+            Log.d(TAG, "strict feed parse failed, retrying without itunes text blocks: ${e.message}")
+            try {
+                parseFeedStrict(stripItunesTextBlocks(xml))
+            } catch (e2: Exception) {
+                Log.d(TAG, "sanitized feed parse failed, using lenient extraction: ${e2.message}")
+                parseFeedLenient(xml)
+            }
+        }
+        return buildCompactJson(feedTitle, feedDescription, episodes)
+    }
+
+    private fun buildCompactJson(
+        feedTitle: String,
+        feedDescription: String,
+        episodes: List<JSONObject>
+    ): String {
+        val root = JSONObject()
+        root.put("feedTitle", feedTitle.trim().take(300))
+        root.put("feedDescription", feedDescription.trim().take(1000))
+        val arr = JSONArray()
+        for (ep in episodes.take(MAX_EPISODES)) arr.put(ep)
+        root.put("episodes", arr)
+        var json = root.toString()
+        while (json.length > MAX_FEED_JSON_CHARS && arr.length() > 0) {
+            arr.remove(arr.length() - 1)
+            json = root.toString()
+        }
+        return json
+    }
+
+    /**
+     * v0.2.4 — strip the itunes text blocks (subtitle, summary) before a
+     * retry parse. They are not used in the compact JSON (subtitle feeds
+     * feedDescription only as a fallback), and a dangling "<" inside one
+     * of them is the observed malformed-feed failure (Never Not Funny).
+     */
+    private fun stripItunesTextBlocks(xml: String): String {
+        var out = xml
+        for (tag in listOf("itunes:subtitle", "itunes:summary")) {
+            out = out.replace(
+                Regex(
+                    "<$tag[^>]*>.*?</$tag>",
+                    setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+                ),
+                ""
+            )
+        }
+        return out
+    }
+
+    /** Clean a raw text fragment pulled out by the lenient parser. */
+    private fun cleanLenientText(raw: String?): String {
+        if (raw.isNullOrEmpty()) return ""
+        return raw
+            .replace("<![CDATA[", "")
+            .replace("]]>", "")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .trim()
+    }
+
+    /** First `<tag>...</tag>` (or self-closing-attribute) match inside [block]. */
+    private fun lenientTag(block: String, tag: String): String {
+        val m = Regex(
+            "<$tag[^>]*>(.*?)</$tag>",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        ).find(block) ?: return ""
+        return cleanLenientText(m.groupValues[1])
+    }
+
+    /**
+     * v0.2.4 — lenient last-resort feed parse. Extracts only the fields
+     * the compact JSON needs (channel title/description, per-item title,
+     * enclosure URL, pubDate, duration, guid) with regexes, so a
+     * malformed element elsewhere in the document cannot fail the
+     * import. Best-effort: an item with neither title nor audio URL is
+     * skipped, exactly like the strict path.
+     */
+    private fun parseFeedLenient(xml: String): Triple<String, String, List<JSONObject>> {
+        val head = xml.substringBefore("<item>").substringBefore("<entry>")
+        var feedTitle = lenientTag(head, "title")
+        if (feedTitle.isEmpty()) feedTitle = lenientTag(xml, "title")
+        var feedDescription = lenientTag(head, "description")
+        if (feedDescription.isEmpty()) feedDescription = lenientTag(head, "itunes:subtitle")
+        if (feedDescription.isEmpty()) feedDescription = lenientTag(head, "itunes:summary")
+        val episodes = ArrayList<JSONObject>()
+        val itemRe = Regex(
+            "<(?:item|entry)>(.*?)</(?:item|entry)>",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+        for (match in itemRe.findAll(xml)) {
+            val block = match.groupValues[1]
+            var audio = Regex(
+                "<enclosure[^>]*url\\s*=\\s*\"([^\"]+)\"",
+                setOf(RegexOption.IGNORE_CASE)
+            ).find(block)?.groupValues?.getOrNull(1) ?: ""
+            if (audio.isEmpty()) {
+                audio = Regex(
+                    "<enclosure[^>]*url\\s*=\\s*'([^']+)'",
+                    setOf(RegexOption.IGNORE_CASE)
+                ).find(block)?.groupValues?.getOrNull(1) ?: ""
+            }
+            if (audio.isEmpty()) {
+                val link = Regex(
+                    "<link[^>]*href\\s*=\\s*\"([^\"]+\\.mp3[^\"]*)\"",
+                    setOf(RegexOption.IGNORE_CASE)
+                ).find(block)?.groupValues?.getOrNull(1) ?: ""
+                audio = link
+            }
+            val title = lenientTag(block, "title")
+            var date = lenientTag(block, "pubDate")
+            if (date.isEmpty()) date = lenientTag(block, "published")
+            if (date.isEmpty()) date = lenientTag(block, "updated")
+            val duration = lenientTag(block, "itunes:duration")
+            var guid = lenientTag(block, "guid")
+            if (guid.isEmpty()) guid = lenientTag(block, "id")
+            if (title.isNotEmpty() || audio.isNotEmpty()) {
+                episodes.add(JSONObject().apply {
+                    put("title", title.trim().take(300))
+                    put("audioUrl", audio.trim().take(2000))
+                    put("pubDate", date.trim().take(100))
+                    put("duration", duration.trim().take(20))
+                    put("guid", guid.trim().take(500))
+                })
+            }
+        }
+        return Triple(feedTitle, feedDescription, episodes)
+    }
+
+    private fun parseFeedStrict(xml: String): Triple<String, String, List<JSONObject>> {
         val factory = XmlPullParserFactory.newInstance()
         factory.isNamespaceAware = true
         val parser = factory.newPullParser()
@@ -299,18 +450,7 @@ class AudioBridge(private val activity: MainActivity) {
             }
             eventType = parser.next()
         }
-        val root = JSONObject()
-        root.put("feedTitle", feedTitle.trim().take(300))
-        root.put("feedDescription", feedDescription.trim().take(1000))
-        val arr = JSONArray()
-        for (ep in episodes.take(MAX_EPISODES)) arr.put(ep)
-        root.put("episodes", arr)
-        var json = root.toString()
-        while (json.length > MAX_FEED_JSON_CHARS && arr.length() > 0) {
-            arr.remove(arr.length() - 1)
-            json = root.toString()
-        }
-        return json
+        return Triple(feedTitle, feedDescription, episodes)
     }
 
     /**
