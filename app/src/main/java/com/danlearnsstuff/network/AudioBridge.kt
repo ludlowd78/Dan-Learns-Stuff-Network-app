@@ -195,6 +195,7 @@ class AudioBridge(private val activity: MainActivity) {
      * JSON the web side parses instead of raw XML:
      *
      * `{"feedTitle": "...", "feedDescription": "...",
+     *   "feedImage": "...",
      *   "episodes": [{"title": "...", "audioUrl": "...",
      *   "pubDate": "...", "duration": "...", "guid": "..."}]}`
      *
@@ -212,7 +213,20 @@ class AudioBridge(private val activity: MainActivity) {
      * to a lenient regex extraction, so one malformed element (e.g. a
      * dangling "<" in an itunes:subtitle, as in the Never Not Funny
      * feed) no longer fails the whole import. Contract unchanged.
+     *
+     * v0.2.5 — feed artwork: the compact JSON now also carries
+     * `feedImage`, the feed's own artwork URL (itunes:image href,
+     * RSS image url, or Atom logo/icon), so imported shows can display
+     * their real cover instead of the generic fallback.
      */
+    /** v0.2.5 — one parsed feed: title, description, artwork URL, episodes. */
+    private data class FeedData(
+        val title: String,
+        val description: String,
+        val image: String,
+        val episodes: List<JSONObject>
+    )
+
     private fun parseFeedToCompactJson(xml: String): String {
         // v0.2.4 — tolerant parsing: some real-world feeds (Never Not
         // Funny) carry a malformed bit — a dangling "<" inside an
@@ -222,7 +236,7 @@ class AudioBridge(private val activity: MainActivity) {
         // compact JSON); if that still fails, fall back to a lenient
         // regex extraction of the fields the app needs. The returned
         // contract is unchanged.
-        val (feedTitle, feedDescription, episodes) = try {
+        val (feedTitle, feedDescription, feedImage, episodes) = try {
             parseFeedStrict(xml)
         } catch (e: Exception) {
             Log.d(TAG, "strict feed parse failed, retrying without itunes text blocks: ${e.message}")
@@ -233,17 +247,19 @@ class AudioBridge(private val activity: MainActivity) {
                 parseFeedLenient(xml)
             }
         }
-        return buildCompactJson(feedTitle, feedDescription, episodes)
+        return buildCompactJson(feedTitle, feedDescription, feedImage, episodes)
     }
 
     private fun buildCompactJson(
         feedTitle: String,
         feedDescription: String,
+        feedImage: String,
         episodes: List<JSONObject>
     ): String {
         val root = JSONObject()
         root.put("feedTitle", feedTitle.trim().take(300))
         root.put("feedDescription", feedDescription.trim().take(1000))
+        root.put("feedImage", feedImage.trim().take(2000))
         val arr = JSONArray()
         for (ep in episodes.take(MAX_EPISODES)) arr.put(ep)
         root.put("episodes", arr)
@@ -307,13 +323,27 @@ class AudioBridge(private val activity: MainActivity) {
      * import. Best-effort: an item with neither title nor audio URL is
      * skipped, exactly like the strict path.
      */
-    private fun parseFeedLenient(xml: String): Triple<String, String, List<JSONObject>> {
+    private fun parseFeedLenient(xml: String): FeedData {
         val head = xml.substringBefore("<item>").substringBefore("<entry>")
         var feedTitle = lenientTag(head, "title")
         if (feedTitle.isEmpty()) feedTitle = lenientTag(xml, "title")
         var feedDescription = lenientTag(head, "description")
         if (feedDescription.isEmpty()) feedDescription = lenientTag(head, "itunes:subtitle")
         if (feedDescription.isEmpty()) feedDescription = lenientTag(head, "itunes:summary")
+        // v0.2.5 — feed artwork: itunes:image href first, then RSS image url, Atom logo/icon.
+        var feedImage = Regex(
+            "<itunes:image[^>]*href\\s*=\\s*\"([^\"]+)\"",
+            setOf(RegexOption.IGNORE_CASE)
+        ).find(xml)?.groupValues?.getOrNull(1) ?: ""
+        if (feedImage.isEmpty()) {
+            feedImage = Regex(
+                "<itunes:image[^>]*href\\s*=\\s*'([^']+)'",
+                setOf(RegexOption.IGNORE_CASE)
+            ).find(xml)?.groupValues?.getOrNull(1) ?: ""
+        }
+        if (feedImage.isEmpty()) feedImage = lenientTag(head, "url")
+        if (feedImage.isEmpty()) feedImage = lenientTag(head, "logo")
+        if (feedImage.isEmpty()) feedImage = lenientTag(head, "icon")
         val episodes = ArrayList<JSONObject>()
         val itemRe = Regex(
             "<(?:item|entry)>(.*?)</(?:item|entry)>",
@@ -355,16 +385,18 @@ class AudioBridge(private val activity: MainActivity) {
                 })
             }
         }
-        return Triple(feedTitle, feedDescription, episodes)
+        return FeedData(feedTitle, feedDescription, feedImage, episodes)
     }
 
-    private fun parseFeedStrict(xml: String): Triple<String, String, List<JSONObject>> {
+    private fun parseFeedStrict(xml: String): FeedData {
         val factory = XmlPullParserFactory.newInstance()
         factory.isNamespaceAware = true
         val parser = factory.newPullParser()
         parser.setInput(StringReader(xml))
         var feedTitle = ""
         var feedDescription = ""
+        var feedImage = ""
+        var feedImageText = ""
         val episodes = ArrayList<JSONObject>()
         var inEpisode = false
         var isAtomEntry = false
@@ -407,6 +439,17 @@ class AudioBridge(private val activity: MainActivity) {
                         name == "title" -> textField = if (inEpisode) "title" else "feedTitle"
                         name == "description" && !inEpisode -> textField = "feedDescription"
                         name == "subtitle" && !inEpisode -> textField = "feedDescription"
+                        name == "image" && !inEpisode -> {
+                            // v0.2.5 — itunes:image carries the artwork as an href attribute.
+                            val href = parser.getAttributeValue(null, "href")
+                            if (!href.isNullOrEmpty() && feedImage.isEmpty()) feedImage = href
+                            textField = null
+                        }
+                        (name == "url" || name == "logo" || name == "icon") && !inEpisode -> {
+                            // v0.2.5 — RSS <image><url>, Atom <logo>/<icon>: text at END_TAG.
+                            feedImageText = ""
+                            textField = "feedImageText"
+                        }
                         name == "pubDate" && inEpisode -> textField = "pubDate"
                         name == "published" && inEpisode -> textField = "pubDate"
                         name == "updated" && inEpisode -> textField = "updated"
@@ -427,6 +470,7 @@ class AudioBridge(private val activity: MainActivity) {
                             "updated" -> if (itemDate.isEmpty()) itemDate += t
                             "duration" -> itemDuration += t
                             "guid" -> itemGuid += t
+                            "feedImageText" -> feedImageText += t
                         }
                     }
                 }
@@ -445,12 +489,16 @@ class AudioBridge(private val activity: MainActivity) {
                         inEpisode = false
                         isAtomEntry = false
                     }
+                    // v0.2.5 — first feed artwork wins; itunes:image href already set above.
+                    if ((name == "url" || name == "logo" || name == "icon") && feedImage.isEmpty() && feedImageText.isNotBlank()) {
+                        feedImage = feedImageText.trim().take(2000)
+                    }
                     textField = null
                 }
             }
             eventType = parser.next()
         }
-        return Triple(feedTitle, feedDescription, episodes)
+        return FeedData(feedTitle, feedDescription, feedImage, episodes)
     }
 
     /**
